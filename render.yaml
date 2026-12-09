@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: opening-bell
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: GROQ_API_KEY
+        sync: false
+      - key: STOCKFISH_PATH
+        value: /usr/games/stockfish
+      - key: MAX_LIVE_GAMES
+        value: "1"
+      - key: ENGINE_THREADS
+        value: "1"
+      - key: ENGINE_TIME_SECONDS
+        value: "0.25"

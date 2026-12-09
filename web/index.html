@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#f5f4ef" />
+  <title>Opening Bell — Live chess, clearly explained</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#" aria-label="Opening Bell home"><span class="brand-mark">♞</span><span>opening<span class="brand-light">bell</span></span></a>
+    <nav class="main-nav"><a class="nav-active" href="#rooms">Live rooms</a><a href="#how">How it works</a><a href="#about">About</a></nav>
+    <div class="top-actions"><span class="status"><i></i> Connecting…</span><button class="create-room-top" id="createRoomBtn">＋ Create room</button><button class="avatar" id="nameBtn" aria-label="Set your display name">A</button></div>
+  </header>
+  <main>
+    <section class="hero" id="about">
+      <div class="hero-copy">
+        <div class="eyebrow"><span class="eyebrow-line"></span> THE GAME, WITH CONTEXT</div>
+        <h1>Every move has<br/>a <em>story.</em></h1>
+        <p>Follow live chess with commentary that makes the ideas behind each move easier to see.</p>
+        <div class="hero-meta"><span class="live-pip"></span> <strong>Live Lichess TV</strong> <span class="meta-dot">·</span> rooms start when you join</div>
+      </div>
+      <div class="hero-art" aria-hidden="true"><div class="orb orb-one"></div><div class="orb orb-two"></div><div class="hero-chess">♞</div><span class="orbit-label label-top">01 / THE OPENING</span><span class="orbit-label label-bottom">FOLLOW THE THREAD ↗</span></div>
+    </section>
+    <section class="rooms-section" id="rooms">
+      <div class="section-heading"><div><div class="eyebrow small-eyebrow">YOUR FRONT ROW SEAT</div><h2>Live rooms <span class="count">04</span></h2></div><div class="room-controls"><div class="search-wrap"><span>⌕</span><input id="search" placeholder="Find a player or game" aria-label="Find a player or game" /></div><button class="filter-button" id="filterBtn">All games <span>⌄</span></button></div></div>
+      <div class="content-grid">
+        <div class="room-list" id="roomList"></div>
+        <aside class="featured-room" id="featuredRoom"></aside>
+      </div>
+    </section>
+    <section class="how-strip" id="how"><div class="how-icon">✳</div><div><span class="eyebrow small-eyebrow">A BETTER WAY TO WATCH</span><h3>Understand the move, not just the notation.</h3></div><p>Engine facts keep the commentary grounded. A shared stream means everyone in a room follows the same game, together.</p><a href="#rooms" class="text-link">Explore rooms <span>↗</span></a></section>
+    <footer><a class="brand footer-brand" href="#"><span class="brand-mark">♞</span><span>opening<span class="brand-light">bell</span></span></a><span>Made for the moments between moves.</span><span class="footer-right">A small project for curious players <span>✳</span></span></footer>
+  </main>
+  <div class="toast" id="toast" role="status"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
+
