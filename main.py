@@ -179,6 +179,30 @@ def _schedule_clock_timeout(game_id: str, delay_seconds: float | None, expected_
     task = asyncio.create_task(_clock_timeout_worker(game_id, delay_seconds, expected_turn), name=f"clock-{game_id}")
     CLOCK_TASKS[game_id] = task
 
+def _legal_moves_map(board: chess.Board) -> dict[str, list[str]]:
+    moves: dict[str, list[str]] = {}
+    for mv in board.legal_moves:
+        src = chess.square_name(mv.from_square)
+        dst = chess.square_name(mv.to_square)
+        bucket = moves.setdefault(src, [])
+        if dst not in bucket:
+            bucket.append(dst)
+    return moves
+
+def _legal_moves_for_state(state: dict[str, Any]) -> dict[str, list[str]]:
+    if state.get("finished"):
+        return {}
+    cached = state.get("legal_moves")
+    if isinstance(cached, dict):
+        return cached
+    try:
+        board = chess.Board(state.get("fen", chess.STARTING_FEN))
+        legal = _legal_moves_map(board)
+        state["legal_moves"] = legal
+        return legal
+    except ValueError:
+        return {}
+
 def public_room(room: dict[str, Any]) -> dict[str, Any]:
     game_id = room["game_id"]; state = GAME_STATE.get(game_id, {})
     wc, bc = _snapshot_clocks(state) if room.get("source") == "play" else (state.get("white_clock"), state.get("black_clock"))
@@ -189,6 +213,7 @@ def public_room(room: dict[str, Any]) -> dict[str, Any]:
             "white_clock": wc, "black_clock": bc,
             "clock_updated_at": state.get("clock_updated_at"),
             "increment_seconds": state.get("increment_seconds", room.get("increment_seconds")),
+            "legal_moves": _legal_moves_for_state(state) if room.get("source") == "play" else None,
             "last_move": state.get("last_move"), "eval_cp": state.get("eval_cp"), "eval_before_cp": state.get("eval_before_cp"),
             "best_san": state.get("best_san"), "pv": state.get("pv", []), "depth": state.get("depth"),
             "last_seq": state.get("last_seq", 0), "status": state.get("status", room.get("status", "waiting")),
@@ -502,7 +527,7 @@ async def emit_game_event(game_id: str, event_type: str, data: dict[str, Any]) -
         state["last_seq"] += 1
         event = {"type": "game_event", "event_type": event_type, "game_id": game_id, "seq": state["last_seq"], "time": datetime.now(timezone.utc).timestamp(), **data}
         if event_type == "position":
-            state.update({k: data[k] for k in ("fen", "last_move", "move_uci", "mover", "turn", "ply", "white_clock", "black_clock", "clock_updated_at", "fullmove_number") if k in data}); state["status"] = "live"
+            state.update({k: data[k] for k in ("fen", "last_move", "move_uci", "mover", "turn", "ply", "white_clock", "black_clock", "clock_updated_at", "legal_moves", "fullmove_number") if k in data}); state["status"] = "live"
         elif event_type == "metadata":
             room = next((r for r in ROOMS.values() if r.get("game_id") == game_id), None)
             if room:
@@ -733,10 +758,12 @@ async def room_socket(websocket: WebSocket, room_id: str):
                                             bc = round(bc + inc, 2)
                                     game_over = board.is_game_over(claim_draw=True)
                                     next_clock_ts = None if game_over else (time.time() if wc is not None else None)
+                                    next_legal = {} if game_over else _legal_moves_map(board)
                                     state["turn"] = next_turn
                                     state["white_clock"] = wc
                                     state["black_clock"] = bc
                                     state["clock_updated_at"] = next_clock_ts
+                                    state["legal_moves"] = next_legal
                                     room["status"] = "finished" if game_over else "live"
                                     await emit_game_event(game_id, "position", {
                                         "fen": board.fen(), "last_move": played_san, "move_uci": uci,
@@ -744,6 +771,7 @@ async def room_socket(websocket: WebSocket, room_id: str):
                                         "to_square": chess.square_name(played_move.to_square),
                                         "mover": mover_color, "turn": next_turn,
                                         "white_clock": wc, "black_clock": bc, "clock_updated_at": next_clock_ts,
+                                        "legal_moves": next_legal,
                                         "ply": board.ply(), "fullmove_number": board.fullmove_number,
                                     })
                                     if game_over:
