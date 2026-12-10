@@ -17,7 +17,9 @@ except ImportError:  # pragma: no cover - optional unless DATABASE_URL is set
 
 ROOT = Path(__file__).resolve().parent.parent
 SESSION_COOKIE = "openingbell_session"
+OAUTH_COOKIE = "openingbell_oauth"
 SESSION_TTL_SECONDS = 60 * 60 * 24 * 7  # 7 days
+OAUTH_TTL_SECONDS = 60 * 10  # 10 minutes
 RESERVED_USERNAMES = {"guest", "viewer", "a viewer", "system"}
 
 _DB_LOCK = threading.Lock()
@@ -86,10 +88,18 @@ def _connect_sqlite() -> sqlite3.Connection:
             username TEXT NOT NULL,
             username_lower TEXT NOT NULL UNIQUE,
             password_hash TEXT NOT NULL,
-            created_at REAL NOT NULL
+            created_at REAL NOT NULL,
+            google_sub TEXT,
+            email TEXT
         )
         """
     )
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
+    if "google_sub" not in cols:
+        conn.execute("ALTER TABLE users ADD COLUMN google_sub TEXT")
+    if "email" not in cols:
+        conn.execute("ALTER TABLE users ADD COLUMN email TEXT")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub ON users(google_sub) WHERE google_sub IS NOT NULL")
     return conn
 
 
@@ -109,10 +119,15 @@ def _connect_pg(url: str):
                             username TEXT NOT NULL,
                             username_lower TEXT NOT NULL UNIQUE,
                             password_hash TEXT NOT NULL,
-                            created_at DOUBLE PRECISION NOT NULL
+                            created_at DOUBLE PRECISION NOT NULL,
+                            google_sub TEXT,
+                            email TEXT
                         )
                         """
                     )
+                    cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS google_sub TEXT")
+                    cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT")
+                    cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub ON users (google_sub) WHERE google_sub IS NOT NULL")
                 conn.commit()
                 _PG_READY_URL = url
     return conn
@@ -273,14 +288,83 @@ def _b64_decode(text: str) -> bytes:
     return base64.urlsafe_b64decode(text + padding)
 
 
-def create_session_token(user: dict) -> str:
-    payload = {"uid": int(user["id"]), "u": user["username"], "exp": int(time.time()) + SESSION_TTL_SECONDS}
-    payload_b64 = _b64_encode(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+def google_oauth_enabled() -> bool:
+    return bool(os.getenv("GOOGLE_CLIENT_ID", "").strip() and os.getenv("GOOGLE_CLIENT_SECRET", "").strip())
+
+
+def _sanitize_oauth_username(display_name: str | None, email: str) -> str:
+    raw = (display_name or "").strip() or email.split("@", 1)[0]
+    cleaned = re.sub(r"[^A-Za-z0-9 _-]", "", raw)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = re.sub(r"^[^A-Za-z0-9]+", "", cleaned)[:24].strip()
+    if len(cleaned) < 2 or cleaned.lower() in RESERVED_USERNAMES:
+        cleaned = "Player"
+    return cleaned
+
+
+def upsert_google_user(sub: str, email: str, display_name: str | None = None) -> dict:
+    base = _sanitize_oauth_username(display_name, email)
+    now = time.time()
+    url = _database_url()
+    if url:
+        with _connect_pg(url) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id, username FROM users WHERE google_sub = %s", (sub,))
+                existing = cur.fetchone()
+                if existing:
+                    return {"id": int(existing[0]), "username": existing[1]}
+            for idx in range(12):
+                candidate = base if idx == 0 else (f"{base[:20]}_{idx + 1}" if idx < 10 else f"{base[:19]}_{secrets.token_hex(2)}")
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "INSERT INTO users (username, username_lower, password_hash, created_at, google_sub, email) "
+                            "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+                            (candidate, candidate.lower(), "!oauth", now, sub, email),
+                        )
+                        user_id = cur.fetchone()[0]
+                    conn.commit()
+                    return {"id": int(user_id), "username": candidate}
+                except psycopg.errors.UniqueViolation:
+                    conn.rollback()
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT id, username FROM users WHERE google_sub = %s", (sub,))
+                        existing = cur.fetchone()
+                        if existing:
+                            return {"id": int(existing[0]), "username": existing[1]}
+        raise AuthError("Could not allocate a unique username for Google sign-in.", 500)
+    with _DB_LOCK:
+        conn = _connect_sqlite()
+        try:
+            existing = conn.execute("SELECT id, username FROM users WHERE google_sub = ?", (sub,)).fetchone()
+            if existing:
+                return {"id": int(existing[0]), "username": existing[1]}
+            for idx in range(12):
+                candidate = base if idx == 0 else (f"{base[:20]}_{idx + 1}" if idx < 10 else f"{base[:19]}_{secrets.token_hex(2)}")
+                try:
+                    cur = conn.execute(
+                        "INSERT INTO users (username, username_lower, password_hash, created_at, google_sub, email) VALUES (?, ?, ?, ?, ?, ?)",
+                        (candidate, candidate.lower(), "!oauth", now, sub, email),
+                    )
+                    conn.commit()
+                    return {"id": int(cur.lastrowid), "username": candidate}
+                except sqlite3.IntegrityError:
+                    existing = conn.execute("SELECT id, username FROM users WHERE google_sub = ?", (sub,)).fetchone()
+                    if existing:
+                        return {"id": int(existing[0]), "username": existing[1]}
+            raise AuthError("Could not allocate a unique username for Google sign-in.", 500)
+        finally:
+            conn.close()
+
+
+def sign_token(payload: dict, ttl_seconds: int) -> str:
+    body = {**payload, "exp": int(time.time()) + ttl_seconds}
+    payload_b64 = _b64_encode(json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
     sig = hmac.new(_get_secret(), payload_b64.encode("ascii"), hashlib.sha256).digest()
     return f"{payload_b64}.{_b64_encode(sig)}"
 
 
-def verify_session_token(token: str | None) -> dict | None:
+def verify_token(token: str | None) -> dict | None:
     if not token or "." not in token:
         return None
     try:
@@ -292,7 +376,21 @@ def verify_session_token(token: str | None) -> dict | None:
         payload = json.loads(_b64_decode(payload_b64).decode("utf-8"))
         if int(payload.get("exp", 0)) <= time.time():
             return None
-        uid = int(payload["uid"])
+        return payload
     except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+        return None
+
+
+def create_session_token(user: dict) -> str:
+    return sign_token({"uid": int(user["id"]), "u": user["username"]}, SESSION_TTL_SECONDS)
+
+
+def verify_session_token(token: str | None) -> dict | None:
+    payload = verify_token(token)
+    if not payload or "uid" not in payload:
+        return None
+    try:
+        uid = int(payload["uid"])
+    except (ValueError, TypeError):
         return None
     return get_user_by_id(uid)

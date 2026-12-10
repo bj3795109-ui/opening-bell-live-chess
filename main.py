@@ -1,24 +1,32 @@
 from __future__ import annotations
-import asyncio, json, os, re
+import asyncio, base64, hashlib, hmac, json, os, re, secrets
 from collections import defaultdict, deque
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlencode
 import chess, httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from services.auth import (
     AuthError,
+    OAUTH_COOKIE,
+    OAUTH_TTL_SECONDS,
     SESSION_COOKIE,
     SESSION_TTL_SECONDS,
     authenticate_user,
     create_session_token,
+    google_oauth_enabled,
     init_auth_db,
     register_user,
+    sign_token,
+    upsert_google_user,
     verify_session_token,
+    verify_token,
 )
 from services.commentary import generate_verified
 from services.engine import engine_status, evaluate, start_engine, stop_engine
@@ -125,7 +133,115 @@ async def refresh_tv_rooms(force: bool = False) -> None:
 @app.get("/api/auth/me")
 async def auth_me(request: Request):
     user = await current_user_from_cookies(request.cookies)
-    return {"authenticated": user is not None, "user": user}
+    return {"authenticated": user is not None, "user": user, "google_enabled": google_oauth_enabled()}
+
+
+def _safe_next_url(raw: str | None) -> str:
+    if not raw or not raw.startswith("/") or raw.startswith("//"):
+        return "/"
+    return raw
+
+
+def _google_redirect_uri(request: Request) -> str:
+    configured = os.getenv("GOOGLE_REDIRECT_URI", "").strip()
+    if configured:
+        return configured
+    scheme = "https" if _is_https(request) else request.url.scheme
+    raw_host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
+    host = raw_host.split(",")[0].strip()
+    return f"{scheme}://{host}/api/auth/google/callback"
+
+
+def _auth_error_redirect(message: str, next_url: str = "/") -> RedirectResponse:
+    sep = "&" if "?" in next_url else "?"
+    return RedirectResponse(url=f"{next_url}{sep}{urlencode({'auth_error': message})}", status_code=302)
+
+
+@app.get("/api/auth/google/login")
+async def google_login(request: Request, next: str = "/"):
+    next_url = _safe_next_url(next)
+    if not google_oauth_enabled():
+        return _auth_error_redirect("Google sign-in is not configured on this server yet.", next_url)
+    client_id = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+    state = secrets.token_urlsafe(24)
+    verifier = secrets.token_urlsafe(48)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+    params = urlencode({
+        "client_id": client_id,
+        "redirect_uri": _google_redirect_uri(request),
+        "response_type": "code",
+        "scope": "openid email profile",
+        "state": state,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "prompt": "select_account",
+    })
+    resp = RedirectResponse(url=f"https://accounts.google.com/o/oauth2/v2/auth?{params}", status_code=302)
+    resp.set_cookie(
+        key=OAUTH_COOKIE,
+        value=sign_token({"state": state, "verifier": verifier, "next": next_url}, OAUTH_TTL_SECONDS),
+        max_age=OAUTH_TTL_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=_is_https(request),
+        path="/",
+    )
+    return resp
+
+
+@app.get("/api/auth/google/callback")
+async def google_callback(request: Request, code: str | None = None, state: str | None = None, error: str | None = None):
+    oauth_data = verify_token(request.cookies.get(OAUTH_COOKIE))
+    next_url = _safe_next_url(oauth_data.get("next") if oauth_data else "/")
+    if error:
+        resp = _auth_error_redirect("Google sign-in was cancelled.", next_url)
+        resp.delete_cookie(OAUTH_COOKIE, path="/")
+        return resp
+    if not oauth_data or not code or not state or not hmac.compare_digest(str(oauth_data.get("state", "")), state):
+        resp = _auth_error_redirect("Google sign-in session expired. Please try again.", next_url)
+        resp.delete_cookie(OAUTH_COOKIE, path="/")
+        return resp
+    if HTTP is None or not google_oauth_enabled():
+        resp = _auth_error_redirect("Google sign-in is unavailable right now.", next_url)
+        resp.delete_cookie(OAUTH_COOKIE, path="/")
+        return resp
+    try:
+        token_res = await HTTP.post(
+            "https://oauth2.googleapis.com/token",
+            data={
+                "code": code,
+                "client_id": os.getenv("GOOGLE_CLIENT_ID", "").strip(),
+                "client_secret": os.getenv("GOOGLE_CLIENT_SECRET", "").strip(),
+                "redirect_uri": _google_redirect_uri(request),
+                "grant_type": "authorization_code",
+                "code_verifier": oauth_data["verifier"],
+            },
+            timeout=15,
+        )
+        token_res.raise_for_status()
+        access_token = token_res.json().get("access_token")
+        if not access_token:
+            raise ValueError("Missing access token")
+        info_res = await HTTP.get(
+            "https://openidconnect.googleapis.com/v1/userinfo",
+            headers={"Authorization": f"Bearer {access_token}"},
+            timeout=15,
+        )
+        info_res.raise_for_status()
+        profile = info_res.json()
+        sub = str(profile.get("sub") or "").strip()
+        email = str(profile.get("email") or "").strip()
+        if not sub or not email or profile.get("email_verified") is False:
+            raise ValueError("Unverified Google account")
+        user = await asyncio.to_thread(upsert_google_user, sub, email, profile.get("name"))
+    except Exception:
+        resp = _auth_error_redirect("Could not complete Google sign-in. Please try again.", next_url)
+        resp.delete_cookie(OAUTH_COOKIE, path="/")
+        return resp
+    resp = RedirectResponse(url=next_url, status_code=302)
+    resp.delete_cookie(OAUTH_COOKIE, path="/")
+    _set_session_cookie(resp, request, user)
+    return resp
 
 @app.post("/api/auth/register")
 async def auth_register(body: AuthCredentials, request: Request, response: Response):
