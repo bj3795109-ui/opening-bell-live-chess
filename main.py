@@ -1,14 +1,25 @@
 from __future__ import annotations
 import asyncio, json, os, re
 from collections import defaultdict, deque
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
 import chess, httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from services.auth import (
+    AuthError,
+    SESSION_COOKIE,
+    SESSION_TTL_SECONDS,
+    authenticate_user,
+    create_session_token,
+    init_auth_db,
+    register_user,
+    verify_session_token,
+)
 from services.commentary import generate_verified
 from services.engine import engine_status, evaluate, start_engine, stop_engine
 load_dotenv()
@@ -34,6 +45,7 @@ TV_ERROR: str | None = None
 async def lifespan(app: FastAPI):
     global HTTP
     HTTP = httpx.AsyncClient(headers={"User-Agent": "OpeningBell/0.2 (live chess commentary prototype)"}, timeout=httpx.Timeout(15.0, connect=15.0, read=None))
+    await asyncio.to_thread(init_auth_db)
     await start_engine()
     yield
     for task in list(INGEST_TASKS.values()): task.cancel()
@@ -46,6 +58,30 @@ app = FastAPI(title="Opening Bell — Live Chess Rooms", lifespan=lifespan)
 class CreateRoom(BaseModel):
     game_id: str
     display_name: str = Field(default="Guest", max_length=24)
+
+class AuthCredentials(BaseModel):
+    username: str
+    password: str
+
+def _is_https(request: Request) -> bool:
+    return request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").lower() == "https"
+
+def _set_session_cookie(response: Response, request: Request, user: dict[str, Any]) -> None:
+    response.set_cookie(
+        key=SESSION_COOKIE,
+        value=create_session_token(user),
+        max_age=SESSION_TTL_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=_is_https(request),
+        path="/",
+    )
+
+async def current_user_from_cookies(cookies: Mapping[str, str]) -> dict[str, Any] | None:
+    token = cookies.get(SESSION_COOKIE)
+    if not token:
+        return None
+    return await asyncio.to_thread(verify_session_token, token)
 
 def room_id_for(game_id: str) -> str: return f"lichess-{game_id}"
 def viewers_for_game(game_id: str) -> int: return sum(len(MEMBERS[rid]) for rid, room in ROOMS.items() if room.get("game_id") == game_id)
@@ -86,6 +122,34 @@ async def refresh_tv_rooms(force: bool = False) -> None:
         TV_ERROR = None
     except (httpx.HTTPError, ValueError, KeyError) as exc: TV_ERROR = f"Could not refresh the Lichess TV list: {exc}"
 
+@app.get("/api/auth/me")
+async def auth_me(request: Request):
+    user = await current_user_from_cookies(request.cookies)
+    return {"authenticated": user is not None, "user": user}
+
+@app.post("/api/auth/register")
+async def auth_register(body: AuthCredentials, request: Request, response: Response):
+    try:
+        user = await asyncio.to_thread(register_user, body.username, body.password)
+    except AuthError as exc:
+        raise HTTPException(exc.status_code, exc.message) from exc
+    _set_session_cookie(response, request, user)
+    return {"authenticated": True, "user": user}
+
+@app.post("/api/auth/login")
+async def auth_login(body: AuthCredentials, request: Request, response: Response):
+    try:
+        user = await asyncio.to_thread(authenticate_user, body.username, body.password)
+    except AuthError as exc:
+        raise HTTPException(exc.status_code, exc.message) from exc
+    _set_session_cookie(response, request, user)
+    return {"authenticated": True, "user": user}
+
+@app.post("/api/auth/logout")
+async def auth_logout(request: Request, response: Response):
+    response.delete_cookie(key=SESSION_COOKIE, httponly=True, samesite="lax", secure=_is_https(request), path="/")
+    return {"authenticated": False, "user": None}
+
 @app.get("/api/health")
 async def health():
     await refresh_tv_rooms(); eng = engine_status()
@@ -105,10 +169,11 @@ async def get_room(room_id: str):
     return public_room(room)
 
 @app.post("/api/rooms")
-async def create_room(body: CreateRoom):
+async def create_room(body: CreateRoom, request: Request):
     await refresh_tv_rooms(); game = next((r for r in ROOMS.values() if r["game_id"] == body.game_id), None)
     if not game: raise HTTPException(404, "Choose a current Lichess TV game first.")
-    rid = f"room-{body.game_id}-{os.urandom(3).hex()}"; name = re.sub(r"[^\w -]", "", body.display_name).strip()[:24] or "Guest"
+    user = await current_user_from_cookies(request.cookies)
+    rid = f"room-{body.game_id}-{os.urandom(3).hex()}"; name = user["username"] if user else (re.sub(r"[^\w -]", "", body.display_name).strip()[:24] or "Guest")
     ROOMS[rid] = {**game, "id": rid, "custom": True, "created_by": name}
     return {**public_room(ROOMS[rid]), "share_url": f"/?room={rid}"}
 
@@ -247,7 +312,10 @@ def start_game_stream(game_id: str) -> bool:
 async def room_socket(websocket: WebSocket, room_id: str):
     await refresh_tv_rooms(); room = ROOMS.get(room_id)
     if not room: await websocket.close(code=4404, reason="Lichess game not found"); return
-    game_id = room["game_id"]; name = re.sub(r"[^\w -]", "", websocket.query_params.get("name", "Guest")).strip()[:24] or "Guest"
+    game_id = room["game_id"]
+    user = await current_user_from_cookies(websocket.cookies)
+    authenticated = user is not None
+    name = user["username"] if user else "A viewer"
     try: last_seq = max(0, int(websocket.query_params.get("last_seq", "0")))
     except ValueError: last_seq = 0
     await websocket.accept(); MEMBERS[room_id][websocket] = name; JOINING.add(websocket); PENDING[websocket] = []
@@ -258,7 +326,8 @@ async def room_socket(websocket: WebSocket, room_id: str):
         await websocket.send_json({"type": "snapshot", "room": public_room(room), "fen": state.get("fen", chess.STARTING_FEN),
             "last_seq": snapshot_seq, "eval_cp": state.get("eval_cp"), "best_san": state.get("best_san"), "pv": state.get("pv", []),
             "depth": state.get("depth"), "latest_commentary": state.get("latest_commentary"), "commentaries": list(state.get("commentaries", [])),
-            "events": replay, "chat": list(CHAT_HISTORY[game_id]), "stream_available": can_stream, "status": state.get("status", "waiting"), "engine": engine_status()})
+            "events": replay, "chat": list(CHAT_HISTORY[game_id]), "stream_available": can_stream, "status": state.get("status", "waiting"),
+            "engine": engine_status(), "authenticated": authenticated, "username": user["username"] if user else None})
         pending = PENDING.pop(websocket, []); JOINING.discard(websocket)
         for event in pending:
             if event.get("seq", 0) > snapshot_seq: await websocket.send_json(event)
@@ -269,6 +338,9 @@ async def room_socket(websocket: WebSocket, room_id: str):
             data = await websocket.receive_json()
             if data.get("type") == "keepalive": await websocket.send_json({"type": "keepalive_ack"}); continue
             if data.get("type") != "chat": await websocket.send_json({"type": "error", "message": "Unsupported room event."}); continue
+            if not authenticated:
+                await websocket.send_json({"type": "error", "message": "Please sign in to send messages."})
+                continue
             text = str(data.get("text", "")).strip()
             if not text or len(text) > 400:
                 await websocket.send_json({"type": "error", "message": "Messages must be 1–400 characters."})

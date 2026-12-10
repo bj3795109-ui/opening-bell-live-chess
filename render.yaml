@@ -15,3 +15,7 @@ services:
         value: "1"
       - key: ENGINE_TIME_SECONDS
         value: "0.25"
+      - key: AUTH_SECRET
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
