@@ -63,6 +63,13 @@ async def lifespan(app: FastAPI):
     HTTP = None
 
 app = FastAPI(title="Opening Bell — Live Chess Rooms", lifespan=lifespan)
+
+@app.middleware("http")
+async def no_stale_static_cache(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path in {"/", "/index.html", "/app.js", "/styles.css"}:
+        response.headers.setdefault("Cache-Control", "no-cache")
+    return response
 class CreateRoom(BaseModel):
     game_id: str
     display_name: str = Field(default="Guest", max_length=24)
