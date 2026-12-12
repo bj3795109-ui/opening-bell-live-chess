@@ -3,41 +3,67 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="theme-color" content="#f5f4ef" />
+  <meta name="theme-color" content="#07080b" />
   <title>Opening Bell — Live chess, clearly explained</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/styles.css?v=7" />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Outfit:wght@400;500;600;700&family=Syne:wght@700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css?v=14" />
 </head>
-<body>
+<body data-play-rooms="1">
+  <canvas id="bg3d" class="bg-webgl" aria-hidden="true"></canvas>
+  <div class="void" aria-hidden="true">
+    <div class="void-stripe"></div>
+    <div class="void-glow void-glow-a"></div>
+    <div class="void-glow void-glow-b"></div>
+  </div>
   <header class="topbar">
-    <a class="brand" href="#" aria-label="Opening Bell home"><span class="brand-mark">♞</span><span>opening<span class="brand-light">bell</span></span></a>
+    <a class="brand" href="#" aria-label="Opening Bell home"><span class="brand-mark">♞</span><span class="brand-word">opening<span class="brand-light">bell</span></span></a>
     <nav class="main-nav"><a class="nav-active" href="#rooms">Live rooms</a><a href="#how">How it works</a><a href="#about">About</a></nav>
     <div class="top-actions"><span class="status"><i></i> Connecting…</span><button class="create-room-top play-btn-top" id="newPlayBtn" type="button">♟ Play 2P</button><button class="create-room-top" id="createRoomBtn">＋ Create room</button><button class="auth-btn" id="authBtn" type="button" aria-label="Sign in">Sign in</button></div>
   </header>
   <main>
     <section class="hero" id="about">
       <div class="hero-copy">
-        <div class="eyebrow"><span class="eyebrow-line"></span> THE GAME, WITH CONTEXT</div>
+        <div class="eyebrow"><span class="eyebrow-line"></span> SPATIAL CHESS · VERIFIED ENGINE</div>
         <h1>Every move has<br/>a <em>story.</em></h1>
-        <p>Follow live chess with commentary that makes the ideas behind each move easier to see.</p>
-        <div class="hero-meta"><span class="live-pip"></span> <strong>Live Lichess TV</strong> <span class="meta-dot">·</span> rooms start when you join</div>
+        <p>Follow live Lichess TV games in real-time 3D with Stockfish evaluation and commentary where every claim is grounded in board facts.</p>
+        <div class="hero-actions">
+          <a href="#rooms" class="btn-primary">Explore live rooms</a>
+          <button type="button" class="btn-ghost" id="heroPlayBtn">Start 2P match <span>↗</span></button>
+          <button type="button" class="btn-ghost" id="heroJoinLinkBtn">Join via link</button>
+        </div>
+        <div class="hero-meta"><span class="live-pip"></span> <strong>Live Lichess TV</strong> <span class="meta-dot">·</span> Stockfish pool + verified claims</div>
       </div>
-      <div class="hero-art" aria-hidden="true"><div class="orb orb-one"></div><div class="orb orb-two"></div><div class="hero-chess">♞</div><span class="orbit-label label-top">01 / THE OPENING</span><span class="orbit-label label-bottom">FOLLOW THE THREAD ↗</span></div>
+      <div class="hero-stage" id="heroArt" aria-hidden="true">
+        <div class="callout callout-tl"><span class="callout-id">01 / WEBGL STAGE</span>Drag to orbit</div>
+        <div class="callout callout-tr"><span class="callout-id">02 / ENGINE</span>Stockfish + Motifs</div>
+        <div class="callout callout-bl"><span class="callout-id">03 / VERIFIER</span>Fail-closed grounding</div>
+        <div class="callout callout-br"><span class="callout-id">04 / STREAM</span>Shared room sync</div>
+        <div class="iso-rig"><div class="iso-shadow"></div><div class="iso-board" id="heroBoard"></div></div>
+        <div class="orange-edge"></div>
+      </div>
+    </section>
+    <section class="dimensions" aria-label="Architecture">
+      <div class="dim-grid">
+        <article class="dim-card"><span class="dim-index">01 / MOTIFS</span><h3>Board Facts</h3><p>Forks, pins, discovered checks, hanging pieces, and 3,870+ ECO openings detected deterministically.</p><strong>100<span class="dim-unit">%</span></strong></article>
+        <article class="dim-card"><span class="dim-index">02 / VERIFIER</span><h3>Claims-First</h3><p>Every sentence must cite fact IDs. Unverifiable claims or vague judgements are rejected before publishing.</p><strong>0<span class="dim-unit"> hallucinations</span></strong></article>
+        <article class="dim-card"><span class="dim-index">03 / ENGINE</span><h3>Stockfish Pool</h3><p>LRU-cached FEN analysis via in-process pool or gRPC worker with depth, PV, and centipawn swing.</p><strong>60<span class="dim-unit">% cached/gated</span></strong></article>
+        <article class="dim-card"><span class="dim-index">04 / REAL-TIME</span><h3>3D Watch Rooms</h3><p>Interactive WebGL chessboard, dual-player eval bar, replay by sequence, and authenticated live chat.</p><strong>3D<span class="dim-unit"> / 2D toggle</span></strong></article>
+      </div>
     </section>
     <section class="rooms-section" id="rooms">
-      <div class="section-heading"><div><div class="eyebrow small-eyebrow">YOUR FRONT ROW SEAT</div><h2>Live rooms <span class="count">04</span></h2></div><div class="room-controls"><div class="search-wrap"><span>⌕</span><input id="search" placeholder="Find a player or game" aria-label="Find a player or game" /></div><button class="filter-button" id="filterBtn">All games <span>⌄</span></button></div></div>
+      <div class="section-heading"><div><div class="eyebrow small-eyebrow">YOUR FRONT ROW SEAT</div><h2>Live rooms <span class="count">04</span></h2></div><div class="room-controls"><div class="search-wrap"><span>⌕</span><input id="search" placeholder="Find a player or game" aria-label="Find a player or game" /></div><button class="filter-button" id="filterBtn">All games <span>⌄</span></button><button class="filter-button join-link-btn" id="joinLinkBtn" type="button">🔗 Join via link</button></div></div>
       <div class="content-grid">
         <div class="room-list" id="roomList"></div>
         <aside class="featured-room" id="featuredRoom"></aside>
       </div>
     </section>
-    <section class="how-strip" id="how"><div class="how-icon">✳</div><div><span class="eyebrow small-eyebrow">A BETTER WAY TO WATCH</span><h3>Understand the move, not just the notation.</h3></div><p>Engine facts keep the commentary grounded. A shared stream means everyone in a room follows the same game, together.</p><a href="#rooms" class="text-link">Explore rooms <span>↗</span></a></section>
-    <footer><a class="brand footer-brand" href="#"><span class="brand-mark">♞</span><span>opening<span class="brand-light">bell</span></span></a><span>Made for the moments between moves.</span><span class="footer-right">A small project for curious players <span>✳</span></span></footer>
+    <section class="how-strip" id="how"><div class="how-icon">✳</div><div><span class="eyebrow small-eyebrow">A BETTER WAY TO WATCH</span><h3>Understand the move, not just the notation.</h3></div><p>Every claim is a board or Stockfish fact the verifier can check; anything it cannot prove never reaches the room. A shared stream means everyone in a room follows the same game, together.</p><a href="#rooms" class="text-link">Explore rooms <span>↗</span></a></section>
+    <footer><a class="brand footer-brand" href="#"><span class="brand-mark">♞</span><span class="brand-word">opening<span class="brand-light">bell</span></span></a><span>Made for the moments between moves.</span><span class="footer-right">A small project for curious players <span>✳</span></span></footer>
   </main>
   <div class="toast" id="toast" role="status"></div>
-  <script src="/app.js?v=7"></script>
+  <script type="module" src="/scene3d.js?v=14"></script>
+  <script src="/app.js?v=14"></script>
 </body>
 </html>
-

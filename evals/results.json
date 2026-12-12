@@ -1,0 +1,134 @@
+{
+  "seed": 13,
+  "corpus": {
+    "games": 5,
+    "moves": 210,
+    "engine_time_s": 0.05
+  },
+  "gating": {
+    "moves": 210,
+    "critical_moves": 86,
+    "critical_rate": 0.41,
+    "llm_calls_saved_by_gating": 0.59,
+    "motif_kinds": {
+      "evaluation": 210,
+      "move": 210,
+      "quality": 210,
+      "best_move": 208,
+      "hanging": 42,
+      "capture": 42,
+      "material": 42,
+      "opening": 17,
+      "check": 8,
+      "castling": 4,
+      "pin": 4,
+      "mate": 2
+    }
+  },
+  "verifier": {
+    "truthful_drafts": 630,
+    "v2_false_reject_rate": 0.0,
+    "v1_false_reject_rate": 0.3159,
+    "hallucinated_drafts": 2414,
+    "v2_catch_rate": 1.0,
+    "v1_catch_rate": 0.4403,
+    "v2_nolex_catch_rate": 0.9412,
+    "v2_nolex_false_reject_rate": 0.0,
+    "by_mutator": {
+      "fabricated_opening": {
+        "n": 193,
+        "v2_catch": 1.0,
+        "v2_nolex_catch": 1.0,
+        "v1_catch": 0.01
+      },
+      "fake_cite": {
+        "n": 210,
+        "v2_catch": 1.0,
+        "v2_nolex_catch": 1.0,
+        "v1_catch": 0.01
+      },
+      "invented_consequence": {
+        "n": 210,
+        "v2_catch": 1.0,
+        "v2_nolex_catch": 0.895,
+        "v1_catch": 0.01
+      },
+      "invented_plan": {
+        "n": 210,
+        "v2_catch": 1.0,
+        "v2_nolex_catch": 1.0,
+        "v1_catch": 1.0
+      },
+      "invented_tactic": {
+        "n": 210,
+        "v2_catch": 1.0,
+        "v2_nolex_catch": 1.0,
+        "v1_catch": 1.0
+      },
+      "uncited": {
+        "n": 210,
+        "v2_catch": 1.0,
+        "v2_nolex_catch": 1.0,
+        "v1_catch": 0.01
+      },
+      "vague_judgement": {
+        "n": 210,
+        "v2_catch": 1.0,
+        "v2_nolex_catch": 0.429,
+        "v1_catch": 0.01
+      },
+      "wrong_eval": {
+        "n": 197,
+        "v2_catch": 1.0,
+        "v2_nolex_catch": 1.0,
+        "v1_catch": 1.0
+      },
+      "wrong_number": {
+        "n": 18,
+        "v2_catch": 1.0,
+        "v2_nolex_catch": 1.0,
+        "v1_catch": 0.0
+      },
+      "wrong_piece": {
+        "n": 61,
+        "v2_catch": 1.0,
+        "v2_nolex_catch": 1.0,
+        "v1_catch": 1.0
+      },
+      "wrong_quality": {
+        "n": 210,
+        "v2_catch": 1.0,
+        "v2_nolex_catch": 1.0,
+        "v1_catch": 1.0
+      },
+      "wrong_san": {
+        "n": 150,
+        "v2_catch": 1.0,
+        "v2_nolex_catch": 1.0,
+        "v1_catch": 0.013
+      },
+      "wrong_side": {
+        "n": 210,
+        "v2_catch": 1.0,
+        "v2_nolex_catch": 1.0,
+        "v1_catch": 0.486
+      },
+      "wrong_square": {
+        "n": 115,
+        "v2_catch": 1.0,
+        "v2_nolex_catch": 1.0,
+        "v1_catch": 0.53
+      }
+    }
+  },
+  "simulated_pipeline": {
+    "assumed_llm_hallucination_rate": 0.3,
+    "critical_moves": 86,
+    "published_hallucinations_without_verifier": 30,
+    "published_hallucinations_with_verifier": 0,
+    "first_draft_pass_rate": 0.593,
+    "fallback_rate": 0.093,
+    "rejected_drafts": 43
+  },
+  "runtime_s": 11.9
+}

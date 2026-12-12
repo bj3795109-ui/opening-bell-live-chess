@@ -11,6 +11,10 @@ services:
         value: /usr/games/stockfish
       - key: MAX_LIVE_GAMES
         value: "1"
+      - key: ENABLE_PLAY_ROOMS
+        value: "1"
+      - key: ENGINE_POOL_SIZE
+        value: "1"
       - key: ENGINE_THREADS
         value: "1"
       - key: ENGINE_TIME_SECONDS

@@ -1,0 +1,64 @@
+syntax = "proto3";
+
+package openingbell.analysis.v1;
+
+// Engine pool + motif detection. Stateless: callers supply the previous evaluation.
+service Analysis {
+  rpc Analyze(AnalyzeRequest) returns (AnalyzeReply);
+  rpc Health(HealthRequest) returns (HealthReply);
+}
+
+message AnalyzeRequest {
+  string fen = 1;
+  string prev_fen = 2;     // empty for a standalone position
+  string move_uci = 3;     // move that led from prev_fen to fen
+  bool has_before_cp = 4;
+  int32 before_cp = 5;     // previous evaluation, White POV, centipawns
+  int32 time_ms = 6;       // engine time budget; 0 = server default
+}
+
+message Motif {
+  string id = 1;
+  string kind = 2;
+  string text = 3;
+  int32 weight = 4;
+  repeated string squares = 5;
+  repeated string pieces = 6;
+  repeated string sides = 7;
+  repeated string san = 8;
+  repeated string numbers = 9;
+  repeated string tags = 10;
+}
+
+message AnalyzeReply {
+  int32 eval_cp = 1;
+  string best_uci = 2;
+  string best_san = 3;
+  repeated string pv = 4;
+  int32 depth = 5;
+  bool is_mate = 6;
+  bool has_mate_in = 7;
+  int32 mate_in = 8;
+  string eval_band = 9;
+  string quality = 10;
+  bool has_loss = 11;
+  int32 quality_loss = 12;
+  string phase = 13;
+  string san = 14;
+  string mover = 15;
+  bool capture = 16;
+  bool check = 17;
+  bool mate = 18;
+  bool castling = 19;
+  bool cache_hit = 20;
+  int32 engine_ms = 21;
+  repeated Motif motifs = 22;
+}
+
+message HealthRequest {}
+message HealthReply {
+  bool ready = 1;
+  int32 pool_size = 2;
+  string engine_path = 3;
+  string error = 4;
+}

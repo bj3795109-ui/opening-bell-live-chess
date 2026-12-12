@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 import chess, httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
@@ -28,9 +28,14 @@ from services.auth import (
     verify_session_token,
     verify_token,
 )
-from services.commentary import generate_verified
-from services.engine import engine_status, evaluate, start_engine, stop_engine
+from services import metrics
+from services.analysis_client import AnalysisClient
+from services.commentary import compose
+from services.motifs import Motif
+from services.openings import book_size
 load_dotenv()
+ANALYSIS = AnalysisClient()
+PLAY_ROOMS = os.getenv("DISABLE_PLAY_ROOMS", "0") != "1"
 LICHESS = "https://lichess.org"
 CHANNELS = ["best", "blitz", "bullet", "rapid", "classical"]
 SPEED_NAMES = {"best": "Top rated", "blitz": "Blitz", "bullet": "Bullet", "rapid": "Rapid", "classical": "Classical"}
@@ -58,7 +63,7 @@ async def lifespan(app: FastAPI):
     global HTTP
     HTTP = httpx.AsyncClient(headers={"User-Agent": "OpeningBell/0.2 (live chess commentary prototype)"}, timeout=httpx.Timeout(15.0, connect=15.0, read=None))
     await asyncio.to_thread(init_auth_db)
-    await start_engine()
+    await ANALYSIS.start()
     yield
     for task in list(INGEST_TASKS.values()): task.cancel()
     if INGEST_TASKS: await asyncio.gather(*INGEST_TASKS.values(), return_exceptions=True)
@@ -68,7 +73,7 @@ async def lifespan(app: FastAPI):
     if CLOCK_TASKS: await asyncio.gather(*CLOCK_TASKS.values(), return_exceptions=True)
     CLOCK_TASKS.clear()
     GAME_LOCKS.clear(); MOVE_LOCKS.clear(); ANALYSIS_LOCKS.clear(); CHAT_LOCKS.clear()
-    await stop_engine()
+    await ANALYSIS.stop()
     await HTTP.aclose()
     HTTP = None
 
@@ -77,7 +82,7 @@ app = FastAPI(title="Opening Bell — Live Chess Rooms", lifespan=lifespan)
 @app.middleware("http")
 async def no_stale_static_cache(request: Request, call_next):
     response = await call_next(request)
-    if request.url.path in {"/", "/index.html", "/app.js", "/styles.css"}:
+    if request.url.path in {"/", "/index.html", "/app.js", "/scene3d.js", "/styles.css"}:
         response.headers.setdefault("Cache-Control", "no-cache")
     return response
 class CreateRoom(BaseModel):
@@ -131,6 +136,45 @@ def _snapshot_clocks(state: dict[str, Any]) -> tuple[float | None, float | None]
         else:
             bc_f = max(0.0, bc_f - elapsed)
     return round(wc_f, 2), round(bc_f, 2)
+
+def _remove_room_data(room_id: str) -> dict[str, Any] | None:
+    room = ROOMS.pop(room_id, None)
+    if not room:
+        return None
+    MEMBERS.pop(room_id, None)
+    game_id = room.get("game_id")
+    still_referenced = any(r.get("game_id") == game_id for r in ROOMS.values())
+    if game_id and not still_referenced:
+        _cancel_clock_task(game_id)
+        GAME_STATE.pop(game_id, None)
+        CHAT_HISTORY.pop(game_id, None)
+        if room.get("source") != "play":
+            t = INGEST_TASKS.pop(game_id, None)
+            if t and not t.done():
+                t.cancel()
+    return room
+
+def _cleanup_stale_rooms() -> None:
+    now = time.time()
+    for rid, room in list(ROOMS.items()):
+        if not room.get("custom") and room.get("source") != "play":
+            continue
+        if MEMBERS.get(rid):
+            room["empty_since"] = None
+            continue
+        empty_since = room.get("empty_since")
+        if empty_since is None:
+            empty_since = room.get("created_at") or now
+            room["empty_since"] = empty_since
+        state = GAME_STATE.get(room.get("game_id", ""), {})
+        if room.get("source") != "play":
+            ttl = 25.0
+        elif state.get("finished"):
+            ttl = 20.0
+        else:
+            ttl = 120.0
+        if now - float(empty_since) >= ttl:
+            _remove_room_data(rid)
 
 def _cancel_clock_task(game_id: str) -> None:
     task = CLOCK_TASKS.pop(game_id, None)
@@ -204,7 +248,7 @@ def _legal_moves_for_state(state: dict[str, Any]) -> dict[str, list[str]]:
         return {}
 
 def public_room(room: dict[str, Any]) -> dict[str, Any]:
-    game_id = room["game_id"]; state = GAME_STATE.get(game_id, {})
+    game_id = room["game_id"]; rid = room.get("id", game_id); state = GAME_STATE.get(game_id, {})
     wc, bc = _snapshot_clocks(state) if room.get("source") == "play" else (state.get("white_clock"), state.get("black_clock"))
     return {**room, "source": room.get("source", "lichess"), "viewer_count": viewers_for_game(game_id),
             "fen": state.get("fen", room.get("fen", chess.STARTING_FEN)),
@@ -217,11 +261,14 @@ def public_room(room: dict[str, Any]) -> dict[str, Any]:
             "last_move": state.get("last_move"), "eval_cp": state.get("eval_cp"), "eval_before_cp": state.get("eval_before_cp"),
             "best_san": state.get("best_san"), "pv": state.get("pv", []), "depth": state.get("depth"),
             "last_seq": state.get("last_seq", 0), "status": state.get("status", room.get("status", "waiting")),
-            "latest_commentary": state.get("latest_commentary"), "engine_ready": engine_status()["ready"],
+            "latest_commentary": state.get("latest_commentary"), "engine_ready": ANALYSIS.status()["ready"],
+            "invite_player_url": f"/?room={rid}&role=play" if room.get("source") == "play" else None,
+            "watch_url": f"/?room={rid}&role=watch",
             "lichess_url": None if room.get("source") == "play" else f"https://lichess.org/{game_id}"}
 
 async def refresh_tv_rooms(force: bool = False) -> None:
     global TV_REFRESHED_AT, TV_ERROR
+    _cleanup_stale_rooms()
     now = asyncio.get_running_loop().time()
     if not force and now - TV_REFRESHED_AT < 25: return
     TV_REFRESHED_AT = now
@@ -384,10 +431,20 @@ async def auth_logout(request: Request, response: Response):
 
 @app.get("/api/health")
 async def health():
-    await refresh_tv_rooms(); eng = engine_status()
-    return {"ok": True, "lichess_connected": TV_ERROR is None, "lichess_error": TV_ERROR, "engine_ready": eng["ready"], "engine_path": eng["path"],
-            "engine_error": eng["error"], "groq_configured": bool(os.getenv("GROQ_API_KEY")), "websocket": "ready",
+    await refresh_tv_rooms(); eng = await ANALYSIS.health()
+    return {"ok": True, "lichess_connected": TV_ERROR is None, "lichess_error": TV_ERROR, "engine_ready": eng["ready"], "engine_path": eng.get("path"),
+            "engine_error": eng.get("error"), "analysis_mode": eng["mode"], "engine_pool_size": eng.get("pool_size"),
+            "llm_configured": bool(os.getenv("GROQ_API_KEY")), "groq_configured": bool(os.getenv("GROQ_API_KEY")), "websocket": "ready",
             "active_game_streams": sum(not t.done() for t in INGEST_TASKS.values()), "stream_limit": MAX_LIVE_GAMES}
+
+@app.get("/api/metrics")
+async def get_metrics():
+    """Operational counters: LLM call rate, first-draft pass rate, fallback rate, cache hit rates, latency percentiles."""
+    return {**metrics.snapshot(), "engine": ANALYSIS.status(), "openings_book": book_size()}
+
+@app.get("/api/config")
+async def get_config():
+    return {"play_rooms": PLAY_ROOMS, "analysis_mode": ANALYSIS.mode}
 
 @app.get("/api/rooms")
 async def list_rooms():
@@ -411,11 +468,39 @@ async def create_room(body: CreateRoom, request: Request):
     if not game: raise HTTPException(404, "Choose a current Lichess TV game first.")
     user = await current_user_from_cookies(request.cookies)
     rid = f"room-{body.game_id}-{os.urandom(3).hex()}"; name = user["username"] if user else (re.sub(r"[^\w -]", "", body.display_name).strip()[:24] or "Guest")
-    ROOMS[rid] = {**game, "id": rid, "custom": True, "created_by": name}
+    now_ts = time.time()
+    ROOMS[rid] = {**game, "id": rid, "custom": True, "created_by": name, "created_by_user_id": user["id"] if user else None, "created_at": now_ts, "empty_since": now_ts}
     return {**public_room(ROOMS[rid]), "share_url": f"/?room={rid}"}
+
+@app.delete("/api/rooms/{room_id}")
+async def delete_room(room_id: str, request: Request):
+    room = ROOMS.get(room_id)
+    if not room:
+        raise HTTPException(404, "Room not found.")
+    if not room.get("custom") and room.get("source") != "play":
+        raise HTTPException(400, "Default Lichess TV rooms cannot be deleted.")
+    user = await current_user_from_cookies(request.cookies)
+    allowed_ids = {uid for uid in (room.get("created_by_user_id"), room.get("white_user_id"), room.get("black_user_id")) if uid}
+    if room.get("source") == "play":
+        if not user or user["id"] not in allowed_ids:
+            raise HTTPException(403, "Only the room creator or a seated player can delete this 2-player room.")
+    elif allowed_ids:
+        if not user or user["id"] not in allowed_ids:
+            raise HTTPException(403, "Only the room creator can delete this room.")
+    sockets = list(MEMBERS.get(room_id, {}).keys())
+    for ws in sockets:
+        try:
+            await ws.send_json({"type": "room_closed", "message": "This room was deleted."})
+            await ws.close(code=1000, reason="Room deleted")
+        except Exception:
+            pass
+    _remove_room_data(room_id)
+    return {"deleted": True, "id": room_id}
 
 @app.post("/api/play-rooms")
 async def create_play_room(body: CreatePlayRoom, request: Request):
+    if not PLAY_ROOMS:
+        raise HTTPException(404, "2-player rooms are disabled on this deployment.")
     user = await current_user_from_cookies(request.cookies)
     if not user:
         raise HTTPException(401, "Sign in to start a 2-player game.")
@@ -430,6 +515,7 @@ async def create_play_room(body: CreatePlayRoom, request: Request):
     rid = f"play-{secrets.token_hex(4)}"
     base_seconds = float(body.minutes * 60)
     tc_label = f"{body.minutes}+{body.increment}"
+    now_ts = time.time()
     ROOMS[rid] = {
         "id": rid, "game_id": rid, "source": "play", "channel": "play",
         "event": f"2-Player Room · {tc_label}", "speed": tc_label,
@@ -438,7 +524,8 @@ async def create_play_room(body: CreatePlayRoom, request: Request):
         "black": user["username"] if color == "black" else "Open seat",
         "white_user_id": user["id"] if color == "white" else None,
         "black_user_id": user["id"] if color == "black" else None,
-        "custom": True, "created_by": user["username"], "status": "waiting",
+        "custom": True, "created_by": user["username"], "created_by_user_id": user["id"],
+        "created_at": now_ts, "empty_since": now_ts, "status": "waiting",
     }
     GAME_STATE[rid] = {
         "fen": chess.STARTING_FEN, "turn": "white",
@@ -551,43 +638,32 @@ def update_players_from_metadata(game_id: str, metadata: dict[str, Any]) -> None
         if user.get("name"): room[color] = user["name"]
         if player.get("rating"): room[f"{color}_rating"] = player["rating"]
 
-def phase_for(board: chess.Board) -> str:
-    if board.fullmove_number <= 12: return "opening"
-    if len(board.piece_map()) <= 12: return "endgame"
-    return "middlegame"
-
-def quality_facts(before_cp: int | None, after_cp: int, mover: str) -> tuple[str, int | None]:
-    if before_cp is None: return "unclear", None
-    loss = (1 if mover == "white" else -1) * (before_cp - after_cp)
-    if loss >= 300: return "blunder", loss
-    if loss >= 150: return "mistake", loss
-    if loss >= 80: return "inaccuracy", loss
-    return "sound", loss
-
 async def analyze_position(game_id: str, board: chess.Board, previous_board: chess.Board | None, move: chess.Move | None, san: str | None) -> None:
     async with ANALYSIS_LOCKS[game_id]:
         state = GAME_STATE.setdefault(game_id, {"history": deque(maxlen=240), "commentaries": deque(maxlen=35), "last_seq": 0}); before_cp = state.get("eval_cp")
-        try: analysis = await evaluate(board.fen())
+        has_move = bool(previous_board and move and san)
+        try:
+            result = await ANALYSIS.analyze(board.fen(), previous_board.fen() if has_move else None, move.uci() if has_move else None,
+                                            before_cp if has_move else None)
         except Exception as exc:
+            metrics.inc("analysis_errors")
             await emit_game_event(game_id, "status", {"status": "engine_unavailable", "message": str(exc)[:160]}); return
-        mover = "white" if previous_board and previous_board.turn == chess.WHITE else "black"
-        quality, loss = quality_facts(before_cp, analysis["eval_cp"], mover) if san else ("unclear", None)
-        eval_class = "white_winning" if analysis["eval_cp"] >= 350 else "white_advantage" if analysis["eval_cp"] >= 150 else "black_winning" if analysis["eval_cp"] <= -350 else "black_advantage" if analysis["eval_cp"] <= -150 else "equal"
-        evaluation = {**analysis, "eval_before_cp": before_cp, "quality": quality, "quality_loss": loss, "eval_band": eval_class, "phase": phase_for(board)}
+        if not result.get("cache_hit"): metrics.observe("analysis_ms", result.get("engine_ms", 0))
+        evaluation = {k: result.get(k) for k in ("eval_cp", "best_uci", "best_san", "pv", "depth", "is_mate", "mate_in", "eval_before_cp", "quality",
+                                                 "quality_loss", "eval_band", "phase", "cache_hit", "engine_ms")}
         await emit_game_event(game_id, "evaluation", evaluation)
-        if not san:
-            score = analysis["eval_cp"] / 100
+        motifs = [Motif.from_dict(m) for m in result["motifs"]]
+        if not has_move:
+            score = result["eval_cp"] / 100
             text = f"Stockfish evaluates the current position at {score:+.2f} for White."
-            if analysis.get("best_san"):
-                text += f" Its top move is {analysis['best_san']}."
-            await emit_game_event(game_id, "commentary", {"commentary": text, "claims": [], "verified": True,
-                "source": "stockfish", "verified_claims": 0, "verification_note": "Deterministic Stockfish position summary.",
-                "san": "Current position", "move_number": board.fullmove_number, "eval_cp": analysis["eval_cp"], "quality": "unclear"})
+            if result.get("best_san"): text += f" Its top move is {result['best_san']}."
+            await emit_game_event(game_id, "commentary", {"commentary": text, "claims": [], "verified": True, "source": "engine", "verified_claims": 0,
+                "verification_note": "Deterministic Stockfish position summary.", "san": "Current position", "move_number": board.fullmove_number,
+                "eval_cp": result["eval_cp"], "quality": "unclear", "motifs": []})
             return
-        capture = bool(previous_board and move and previous_board.is_capture(move)); check = board.is_check(); mate = board.is_checkmate(); castling = bool(previous_board and move and previous_board.is_castling(move))
-        facts = {**evaluation, "san": san, "mover": mover, "capture": capture, "check": check, "mate": mate, "castling": castling, "move_number": board.fullmove_number}
-        commentary = await generate_verified(HTTP, facts, board, previous_board, move)
-        await emit_game_event(game_id, "commentary", {**commentary, "san": san, "move_number": board.fullmove_number, "eval_cp": analysis["eval_cp"], "quality": quality})
+        key = f"{previous_board.epd()}|{move.uci()}|{result['quality']}|{result['eval_band']}"
+        commentary = await compose(HTTP, motifs, key)
+        await emit_game_event(game_id, "commentary", {**commentary, "san": san, "move_number": board.fullmove_number, "eval_cp": result["eval_cp"], "quality": result["quality"]})
 
 def schedule_analysis(game_id: str, board: chess.Board, previous_board: chess.Board | None, move: chess.Move | None, san: str | None) -> None:
     task = asyncio.create_task(analyze_position(game_id, board, previous_board, move, san), name=f"analyze-{game_id}")
@@ -668,6 +744,11 @@ def start_game_stream(game_id: str) -> bool:
 
 @app.websocket("/ws/rooms/{room_id}")
 async def room_socket(websocket: WebSocket, room_id: str):
+    origin = websocket.headers.get("origin")
+    allowed = {o.strip() for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()}
+    host = (websocket.headers.get("x-forwarded-host") or websocket.headers.get("host") or "").split(",")[0].strip()
+    if origin and origin not in allowed and urlparse(origin).netloc != host:
+        await websocket.close(code=4403, reason="Cross-origin WebSocket rejected"); return  # blocks cross-site WebSocket hijacking
     room = ROOMS.get(room_id)
     if not room:
         await refresh_tv_rooms()
@@ -679,7 +760,7 @@ async def room_socket(websocket: WebSocket, room_id: str):
     name = user["username"] if user else "A viewer"
     try: last_seq = max(0, int(websocket.query_params.get("last_seq", "0")))
     except ValueError: last_seq = 0
-    await websocket.accept(); MEMBERS[room_id][websocket] = name; JOINING.add(websocket); PENDING[websocket] = []
+    await websocket.accept(); MEMBERS[room_id][websocket] = name; room["empty_since"] = None; JOINING.add(websocket); PENDING[websocket] = []
     can_stream = True if is_play else start_game_stream(game_id)
     async with GAME_LOCKS[game_id]:
         state = GAME_STATE.get(game_id, {}); events = list(state.get("history", [])); snapshot_seq = state.get("last_seq", 0)
@@ -688,7 +769,7 @@ async def room_socket(websocket: WebSocket, room_id: str):
             "last_seq": snapshot_seq, "eval_cp": state.get("eval_cp"), "best_san": state.get("best_san"), "pv": state.get("pv", []),
             "depth": state.get("depth"), "latest_commentary": state.get("latest_commentary"), "commentaries": list(state.get("commentaries", [])),
             "events": replay, "chat": list(CHAT_HISTORY[game_id]), "stream_available": can_stream, "status": state.get("status", room.get("status", "waiting")),
-            "engine": engine_status(), "authenticated": authenticated, "user_id": user["id"] if user else None, "username": user["username"] if user else None})
+            "engine": ANALYSIS.status(), "authenticated": authenticated, "user_id": user["id"] if user else None, "username": user["username"] if user else None})
         pending = PENDING.pop(websocket, []); JOINING.discard(websocket)
         for event in pending:
             if event.get("seq", 0) > snapshot_seq: await websocket.send_json(event)
@@ -816,6 +897,8 @@ async def room_socket(websocket: WebSocket, room_id: str):
     except WebSocketDisconnect: pass
     finally:
         MEMBERS[room_id].pop(websocket, None); JOINING.discard(websocket); PENDING.pop(websocket, None); CHAT_RATE.pop(websocket, None)
+        if not MEMBERS[room_id] and room_id in ROOMS:
+            ROOMS[room_id]["empty_since"] = time.time()
         await broadcast_game(game_id, {"type": "presence", "viewer_count": viewers_for_game(game_id), "name": name, "action": "left"})
         if viewers_for_game(game_id) == 0:
             task = INGEST_TASKS.get(game_id)

@@ -1,166 +1,238 @@
-import re
-from dataclasses import dataclass
+"""Claims-first verifier (v2).
 
-import chess
+The LLM must return sentences that each CITE motif ids (see services/motifs.py). A sentence passes only if
+everything checkable in it is grounded in the motifs it cites:
+
+  * squares, SAN moves, piece names, sides (White/Black) and numbers must appear in a cited motif;
+  * tactical / evaluative vocabulary (fork, pin, hanging, check, blunder, winning, opening, ...) requires a
+    cited motif carrying the matching tag; evaluation words must also agree with the engine band;
+  * unverifiable vocabulary (plans, intentions, pressure, sacrifice, "brilliant", ...) is rejected outright;
+  * negations next to checkable vocabulary are rejected (cannot be proven by the motif set).
+
+The verifier is deliberately fail-closed: a rejected draft is retried once, then replaced by a deterministic
+rendering of the motifs. It is a grounding check, not a proof of full semantic truth: see README "Limits".
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+from .motifs import Motif
+
+MAX_SENTENCES = 3
+MAX_SENTENCE_CHARS = 240
+
+SAN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:O-O-O|O-O|[KQRBN][a-h]?[1-8]?x?[a-h][1-8][+#]?|[a-h]x[a-h][1-8](?:=[QRBN])?[+#]?|[a-h][1-8]=[QRBN][+#]?)(?![A-Za-z0-9])")
+SQUARE_RE = re.compile(r"(?<![A-Za-z0-9])[a-h][1-8](?![A-Za-z0-9])")
+PIECE_RE = re.compile(r"\b(king|queen|rook|bishop|knight|pawn)s?\b", re.I)
+SIDE_RE = re.compile(r"\b(white|black)\b", re.I)
+NUMBER_RE = re.compile(r"(?<![A-Za-z0-9])[+-]?\d+(?:\.\d+)?(?![A-Za-z0-9])")
+NEGATION_RE = re.compile(r"\b(not|no|never|isn't|aren't|wasn't|doesn't|didn't|without|neither|nor)\b|n't", re.I)
+PIECE_WORD = {"king": "king", "queen": "queen", "rook": "rook", "bishop": "bishop", "knight": "knight", "pawn": "pawn"}
+
+# vocabulary -> tag a cited motif must carry
+LEXICON: list[tuple[str, re.Pattern, str]] = [
+    ("fork", re.compile(r"\bfork(?:s|ed|ing)?\b", re.I), "fork"),
+    ("pin", re.compile(r"\bpin(?:s|ned|ning)?\b", re.I), "pin"),
+    ("attack", re.compile(r"\battack(?:s|ed|ing)?\b|\bthreat(?:en|ens|ened|ening)?\b", re.I), "attack"),
+    ("hanging", re.compile(r"\b(?:hanging|en prise|undefended|unprotected|loose|less valuable)\b", re.I), "hanging"),
+    ("check", re.compile(r"\bchecks?\b|\bchecking\b|\bgives check\b", re.I), "check"),
+    ("mate", re.compile(r"\b(?:checkmate|mates?|mating|forced)\b", re.I), "mate"),
+    ("capture", re.compile(r"\bcaptur\w*\b|\btakes\b|\btook\b|\btaking\b", re.I), "capture"),
+    ("castling", re.compile(r"\bcastl\w*\b", re.I), "castling"),
+    ("promotion", re.compile(r"\bpromot\w*\b", re.I), "promotion"),
+    ("discovered", re.compile(r"\bdiscover\w*\b|\buncover\w*\b", re.I), "discovered"),
+    ("blunder", re.compile(r"\bblunder\w*\b", re.I), "quality:blunder"),
+    ("mistake", re.compile(r"\bmistake\w*\b", re.I), "quality:mistake"),
+    ("inaccuracy", re.compile(r"\binaccura\w*\b", re.I), "quality:inaccuracy"),
+    ("sound", re.compile(r"\b(?:sound|solid|accurate)\b", re.I), "quality:sound"),
+    ("best_move", re.compile(r"\b(?:top choice|top move|best move|preferred|engine'?s? (?:choice|pick))\b", re.I), "best_move"),
+    ("evaluation", re.compile(r"\b(?:winning|advantage|ahead|better|equal|level|even|balanced|edge)\b", re.I), "evaluation"),
+    ("material", re.compile(r"\bmaterial\b|\bup \d+\b|\bpoints?\b", re.I), "material"),
+    ("opening", re.compile(r"\b(?:opening|gambit|variation|defen[cs]e)\b", re.I), "opening"),
+]
+LEX_BY_NAME = [(name, rx) for name, rx, _ in LEXICON]
+UNSUPPORTED = re.compile(
+    r"\b(?:plan|plans|planning|strateg\w*|initiative|pressure|pressures|dominat\w*|crushing|brilliant|masterful|decisive|devastating|"
+    r"sacrific\w*|trap\w*|weak\w*|isolated|space|tempo|outpost|compensation|dynamic|positional|likely|probably|should|intend\w*|"
+    r"aims?|hopes?|wants?|because|since|in order|defends?|protects?|develops?|control\w*|threat\w*|only move|clearly|obviously|slight\w*|small|big|huge|massive|significant\w*|overwhelming\w*|tiny)\b", re.I)
+CAPITALIZED_MID = re.compile(r"(?<=[a-z,;] )([A-Z][a-z]+)")  # proper nouns mid-sentence (openings, players)
+OPENING_RE = re.compile(r"This is the (.+) \([A-E]\d\d\)\.")
+# Neutral connective vocabulary a sentence may use besides words found in the facts it cites.
+NEUTRAL_WORDS = frozenset("""
+a an the and or but of on at in by to with for from as is are was were be been being it its this that these those there here
+has have had into onto over than then also still just only again once now while after before when which s notably meanwhile
+play plays played move moves moved lands land goes put puts sits stands says say sees see shows show gives give gave makes made
+costs cost costing about around roughly top first next both side sides piece pieces square squares position game board engine
+stockfish mover current latest turn turns total another other same each all any one
+""".split())
+WORD_RE = re.compile(r"[A-Za-z]+")
+
+
+def _stems(word: str) -> set[str]:
+    """Cheap inflection folding so "pins" matches a cited "pinned" (grounding is about content, not suffixes)."""
+    w = word.lower()
+    out = {w}
+    for suf in ("ing", "ed", "es", "s"):
+        if w.endswith(suf) and len(w) - len(suf) >= 3:
+            base = w[: -len(suf)]
+            out |= {base, base + "e"}
+            if len(base) >= 2 and base[-1] == base[-2]:
+                out.add(base[:-1])
+    return out
+URL_OR_MD = re.compile(r"https?://|[*_`#\[\]<>]")
+
 
 @dataclass
 class Verification:
     passed: bool
-    failures: list[str]
-    checked_claims: int
+    failures: list[str] = field(default_factory=list)
+    checked_claims: int = 0
+    sentences: int = 0
 
 
-def evaluation_band(score: int) -> str:
-    if score >= 350:
-        return "white_winning"
-    if score >= 150:
-        return "white_advantage"
-    if score <= -350:
-        return "black_winning"
-    if score <= -150:
-        return "black_advantage"
-    return "equal"
+def _norm_san(s: str) -> str:
+    return s.rstrip("+#")
 
 
-def move_quality(before_cp: int | None, after_cp: int, mover: str) -> tuple[str, int | None]:
-    if before_cp is None:
-        return "unclear", None
-    sign = 1 if mover == "white" else -1
-    loss = sign * (before_cp - after_cp)
-    if loss >= 300:
-        return "blunder", loss
-    if loss >= 150:
-        return "mistake", loss
-    if loss >= 80:
-        return "inaccuracy", loss
-    return "sound", loss
+def _numbers_equal(a: str, b: str) -> bool:
+    try:
+        return abs(float(a) - float(b)) < 1e-9
+    except ValueError:
+        return a == b
 
 
-def verify_commentary(text: str, claims: object, *, board: chess.Board, previous: chess.Board | None,
-                      move: chess.Move | None, facts: dict) -> Verification:
+def _band_of(motifs_by_id: dict[str, Motif]) -> str | None:
+    for m in motifs_by_id.values():
+        for t in m.tags:
+            if t.startswith("band:"):
+                return t[5:]
+    return None
+
+
+def verify_sentence(text: str, cited: list[Motif], band: str | None, strict_lexical: bool = True) -> list[str]:
+    fails: list[str] = []
+    if not isinstance(text, str) or not text.strip():
+        return ["empty sentence"]
+    if len(text) > MAX_SENTENCE_CHARS:
+        fails.append("sentence too long")
+    if URL_OR_MD.search(SAN_RE.sub(" ", text)):
+        fails.append("markup or URL not allowed")
+
+    # opening names legitimately contain piece words and "Attack"/"Defense": scrub the exact cited name first
+    for m in cited:
+        if m.kind == "opening":
+            found = OPENING_RE.match(m.text)
+            if found:
+                text = text.replace(found.group(1), "OPENINGNAME")
+    text_for_pieces = re.sub(r"(\d+(?:\.\d+)?)\s+(?:pawns?|points?)\b", r"\1", text, flags=re.I)  # "2.6 pawns" is a unit, not a piece
+
+    allowed_tags = {t for m in cited for t in m.tags}
+    allowed_squares = {s for m in cited for s in m.squares}
+    allowed_san = {_norm_san(s) for m in cited for s in m.san}
+    allowed_squares |= {x for s in allowed_san for x in SQUARE_RE.findall(s)}
+    allowed_pieces = {p for m in cited for p in m.pieces}
+    allowed_sides = {s for m in cited for s in m.sides}
+    allowed_numbers = [n for m in cited for n in m.numbers]
+    cited_text = " ".join(m.text for m in cited)
+
+    # SAN tokens
+    scrubbed = text_for_pieces
+    for tok in SAN_RE.findall(text):
+        if _norm_san(tok) not in allowed_san:
+            fails.append(f"move {tok} is not supported by the cited facts")
+    scrubbed = SAN_RE.sub(" ", scrubbed)
+    # squares
+    for sq in SQUARE_RE.findall(scrubbed):
+        if sq not in allowed_squares:
+            fails.append(f"square {sq} is not supported by the cited facts")
+    scrubbed_no_sq = SQUARE_RE.sub(" ", scrubbed)
+    # pieces
+    for m in PIECE_RE.finditer(scrubbed_no_sq):
+        if PIECE_WORD[m.group(1).lower()] not in allowed_pieces:
+            fails.append(f"piece '{m.group(1).lower()}' is not supported by the cited facts")
+    # sides
+    for m in SIDE_RE.finditer(scrubbed_no_sq):
+        if m.group(1).lower() not in allowed_sides:
+            fails.append(f"side '{m.group(1)}' is not supported by the cited facts")
+    # numbers (ignore SAN/square residue already removed)
+    for n in NUMBER_RE.findall(scrubbed_no_sq):
+        if not any(_numbers_equal(n.lstrip("+"), a.lstrip("+")) or _numbers_equal(n, a) for a in allowed_numbers):
+            fails.append(f"number {n} is not supported by the cited facts")
+    # proper nouns must come from the cited facts (openings)
+    for noun in CAPITALIZED_MID.findall(scrubbed_no_sq):
+        if noun not in {"White", "Black", "Stockfish"} and noun not in cited_text:
+            fails.append(f"name '{noun}' is not supported by the cited facts")
+
+    if strict_lexical:
+        # every remaining word must come from the cited facts or be neutral glue: blocks vague, ungrounded judgement
+        vocab = {w.lower() for m in cited for w in WORD_RE.findall(OPENING_RE.sub("OPENINGNAME", m.text) if m.kind == "opening" else m.text)}
+        vocab |= {w for m in cited for w in (m.pieces + m.sides)} | NEUTRAL_WORDS | {"openingname"}
+        body = re.sub(r"\b[A-E]\d\d\b", " ", SQUARE_RE.sub(" ", SAN_RE.sub(" ", text)))  # ECO codes are grounded by the opening fact
+        vocab_stems = set().union(*(_stems(v) for v in vocab))
+        stray = sorted({w.lower() for w in WORD_RE.findall(body) if w.lower() not in vocab and not (_stems(w) & vocab_stems)})
+        if stray:
+            fails.append("ungrounded wording not found in the cited facts: " + ", ".join(stray[:4]))
+
+    for code in re.findall(r"\b[A-E]\d\d\b", text):
+        if code not in cited_text:
+            fails.append(f"ECO code {code} is not supported by the cited facts")
+
+    if UNSUPPORTED.search(text):
+        fails.append(f"unverifiable wording: '{UNSUPPORTED.search(text).group(0)}'")
+
+    hits = [(name, tag) for name, rx, tag in LEXICON if rx.search(text)]
+
+    for name, tag in hits:
+        # 'check' vocabulary may also be satisfied by a mate; evaluation words by a mate line
+        ok = tag in allowed_tags or (tag == "check" and "mate" in allowed_tags)
+        if name == "evaluation" and not ok and "material" in allowed_tags:
+            words = {w.lower() for w in dict(LEX_BY_NAME)["evaluation"].findall(text)}
+            ok = words <= {"level", "even", "balanced", "ahead"}
+        if not ok:
+            fails.append(f"'{name}' wording needs a cited fact tagged '{tag}'")
+    if hits and NEGATION_RE.search(text):
+        fails.append("negated claims cannot be verified")
+
+    # evaluation wording must agree with Stockfish's band (each side is paired with the verdict word next to it)
+    if any(n == "evaluation" for n, _ in hits) and band and "evaluation" in allowed_tags and "mate" not in allowed_tags:
+        low = re.sub(r"material\s+(?:is\s+)?(?:level|even|balanced)", " ", text.lower())
+        if re.search(r"\b(?:equal|level|even|balanced)\b", low) and band != "equal":
+            fails.append("evaluation wording says equal but Stockfish disagrees")
+        for m in re.finditer(r"\b(white|black)\b(?:\W+\w+){0,4}?\W+(winning|advantage|ahead|better|edge)\b", low):
+            side, word = m.group(1), m.group(2)
+            ok_bands = {f"{side}_winning"} if word == "winning" else {f"{side}_winning", f"{side}_advantage"}
+            if band not in ok_bands:
+                fails.append("evaluation wording contradicts Stockfish's evaluation")
+    return fails
+
+
+def verify_draft(draft: object, motifs: list[Motif], strict_lexical: bool = True) -> Verification:
+    """`draft` must look like {"sentences": [{"text": str, "cites": [ids]}]}."""
+    by_id = {m.id: m for m in motifs}
+    band = _band_of(by_id)
+    if not isinstance(draft, dict) or not isinstance(draft.get("sentences"), list):
+        return Verification(False, ["draft is not {sentences:[{text,cites}]}"])
+    sentences = draft["sentences"]
+    if not 1 <= len(sentences) <= MAX_SENTENCES:
+        return Verification(False, [f"expected 1-{MAX_SENTENCES} sentences"], 0, len(sentences))
     failures: list[str] = []
-    if not isinstance(text, str) or not text.strip() or len(text) > 500:
-        return Verification(False, ["Commentary must be a short non-empty string."], 0)
-    if not isinstance(claims, list):
-        return Verification(False, ["The model did not return a claims array."], 0)
-    expected_band = evaluation_band(int(facts["eval_cp"]))
-    expected_quality = facts.get("quality", "unclear")
-    allowed = {"move", "capture", "check", "mate", "castling", "evaluation", "quality", "best_move", "piece_square"}
-    valid_claims: list[dict] = []
-    claim_values: dict[str, list] = {}
-    for claim in claims:
-        if not isinstance(claim, dict) or claim.get("type") not in allowed:
-            failures.append("Unknown or malformed claim.")
+    checked = 0
+    for i, s in enumerate(sentences, 1):
+        if not isinstance(s, dict) or not isinstance(s.get("cites"), list) or not s["cites"]:
+            failures.append(f"sentence {i}: must cite at least one fact id")
             continue
-        kind = claim["type"]
-        valid = False
-        if kind == "move":
-            valid = claim.get("san") == facts.get("san")
-        elif kind == "capture":
-            valid = claim.get("value") is bool(facts.get("capture"))
-        elif kind == "check":
-            valid = claim.get("value") is bool(facts.get("check"))
-        elif kind == "mate":
-            valid = claim.get("value") is bool(facts.get("mate"))
-        elif kind == "castling":
-            valid = claim.get("value") is bool(facts.get("castling"))
-        elif kind == "evaluation":
-            valid = claim.get("value") == expected_band
-        elif kind == "quality":
-            valid = claim.get("value") == expected_quality
-        elif kind == "best_move":
-            valid = bool(facts.get("best_uci")) and claim.get("uci") == facts.get("best_uci")
-        elif kind == "piece_square":
-            square, piece = claim.get("square"), claim.get("piece")
-            try:
-                actual = board.piece_at(chess.parse_square(square))
-                valid = actual is not None and actual.symbol().lower() == str(piece).lower()
-            except (ValueError, TypeError):
-                valid = False
-        if not valid:
-            failures.append(f"Claim failed verification: {kind}.")
-        else:
-            valid_claims.append(claim)
-            claim_values.setdefault(kind, []).append(claim)
+        unknown = [c for c in s["cites"] if c not in by_id]
+        if unknown:
+            failures.append(f"sentence {i}: unknown fact ids {unknown}")
+            continue
+        cited = [by_id[c] for c in dict.fromkeys(s["cites"])]
+        problems = verify_sentence(s.get("text"), cited, band, strict_lexical)
+        failures.extend(f"sentence {i}: {p}" for p in problems)
+        checked += len(cited)
+    return Verification(not failures, failures, checked, len(sentences))
 
-    lower = text.lower()
-    def require(kind: str, pattern: str, description: str):
-        if re.search(pattern, lower) and kind not in claim_values:
-            failures.append(f"Commentary mentions {description} without a declared claim.")
 
-    # Check the meaning in the prose, not only that the JSON claim is true.
-    bool_statements = [
-        ("capture", r"\b(capture|captures|captured|capturing|takes|took)\b", facts.get("capture", False)),
-        ("check", r"\b(check|checks|checking)\b", facts.get("check", False)),
-        ("mate", r"\b(checkmate|mate|mates)\b", facts.get("mate", False)),
-        ("castling", r"\b(castles|castling|castled)\b", facts.get("castling", False)),
-    ]
-    for kind, pattern, actual in bool_statements:
-        if re.search(pattern, lower):
-            require(kind, pattern, kind)
-            claim = claim_values.get(kind, [{}])[0]
-            negated = bool(re.search(r"\b(no|not|never|without|doesn't|didn't)\b.{0,18}" + pattern, lower))
-            stated = not bool(negated)
-            if claim and claim.get("value") is not stated:
-                failures.append(f"The prose contradicts its {kind} claim.")
-            if stated != bool(actual):
-                failures.append(f"The prose makes an incorrect {kind} assertion.")
-
-    eval_cues = r"\b(winning|wins|advantage|advantageous|better|equal|balanced|drawn|dead even|even position|edge)\b"
-    if re.search(eval_cues, lower):
-        require("evaluation", eval_cues, "an evaluation")
-        band = claim_values.get("evaluation", [{}])[0].get("value")
-        if band:
-            is_equal_phrase = bool(re.search(r"\b(equal|balanced|drawn|dead even|even position)\b", lower))
-            side_phrase = re.search(r"\b(white|black)\b.{0,35}\b(winning|wins|advantage|advantageous|better|edge)\b", lower)
-            if is_equal_phrase and band != "equal":
-                failures.append("The prose says the position is equal but the engine evaluation is not equal.")
-            if side_phrase:
-                side, strength = side_phrase.groups()
-                wanted = f"{side}_{'winning' if strength in ('winning', 'wins') else 'advantage'}"
-                if band != wanted and not (wanted.endswith("_advantage") and band == f"{side}_winning"):
-                    failures.append("The side or strength in the evaluation prose does not match Stockfish.")
-            elif not is_equal_phrase and not side_phrase:
-                failures.append("Evaluation wording has no side-specific meaning that can be checked.")
-
-    quality_patterns = {
-        "blunder": r"\b(blunder|blunders|blundered)\b",
-        "mistake": r"\b(mistake|mistakes|mistaken)\b",
-        "inaccuracy": r"\b(inaccuracy|inaccurate)\b",
-        "sound": r"\b(sound move|good move|solid move)\b",
-    }
-    for quality, pattern in quality_patterns.items():
-        if re.search(pattern, lower):
-            require("quality", pattern, "move quality")
-            claim = claim_values.get("quality", [{}])[0]
-            if claim and claim.get("value") != quality:
-                failures.append("The prose move-quality label contradicts its claim.")
-            if expected_quality != quality:
-                failures.append("The prose move-quality label disagrees with the eval swing.")
-
-    if re.search(r"\b(best move|top engine move|engine's choice|only move)\b", lower):
-        require("best_move", r"\b(best move|top engine move|engine's choice|only move)\b", "the engine's preferred move")
-        best = facts.get("best_san")
-        if best and best.lower() not in lower:
-            failures.append("The prose does not name Stockfish's actual best move.")
-
-    piece_names = {"king": "k", "queen": "q", "rook": "r", "bishop": "b", "knight": "n", "pawn": "p"}
-    for match in re.finditer(r"\b(white|black)?\s*(king|queen|rook|bishop|knight|pawn)\s+(?:on|at)\s+([a-h][1-8])\b", lower):
-        color, name, square = match.groups()
-        try:
-            actual = board.piece_at(chess.parse_square(square))
-            correct = actual is not None and actual.symbol().lower() == piece_names[name]
-            if color and actual:
-                correct = correct and actual.color == (chess.WHITE if color == "white" else chess.BLACK)
-        except ValueError:
-            correct = False
-        if not correct:
-            failures.append(f"Piece-square statement ({match.group(0).strip()}) is false on the board.")
-        if not any(c.get("type") == "piece_square" and c.get("piece", "").lower() == piece_names[name] and c.get("square") == square for c in valid_claims):
-            failures.append(f"Piece-square statement ({match.group(0).strip()}) has no matching verified claim.")
-
-    # The current verifier has no tactic-proof claim type, so fail closed on tactical prose.
-    unsupported = r"\b(attacks?|threatens?|threatening|pressure|pressures|forks?|pins?|skewers?|sacrific(?:e|es|ed|ing)|traps?|initiative|weakness|weaknesses|exposed|trapped|isolated|defends?|protects?|targets?)\b"
-    if re.search(unsupported, lower):
-        failures.append("Commentary contains a tactical or positional claim this verifier cannot prove.")
-    return Verification(not failures, failures, len(claims))
+def render_draft(draft: dict) -> str:
+    return " ".join(s["text"].strip() for s in draft["sentences"])

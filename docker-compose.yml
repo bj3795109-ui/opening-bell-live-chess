@@ -1,0 +1,17 @@
+# Scaled topology: web tier talks to a separate, horizontally scalable engine tier over gRPC.
+#   docker compose up --build --scale analysis=2   (put a gRPC-aware LB in front for >1 replica)
+services:
+  analysis:
+    build: .
+    command: python worker.py
+    environment:
+      ENGINE_POOL_SIZE: "2"
+      ENGINE_TIME_SECONDS: "0.35"
+  web:
+    build: .
+    ports: ["10000:10000"]
+    environment:
+      ANALYSIS_GRPC_ADDR: analysis:50051
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      AUTH_SECRET: ${AUTH_SECRET:-dev-only-change-me-dev-only-change-me}
+    depends_on: [analysis]
